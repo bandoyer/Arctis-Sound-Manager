@@ -256,7 +256,10 @@ def should_show_dialog() -> bool:
     if _skip_marker_matches_version():
         return False
     results = run_all_checks()
-    return len(failing(results, min_severity=Severity.DEGRADED)) > 0
+    failed = failing(results, min_severity=Severity.DEGRADED)
+    if failed:
+        log.info("System deps check failed: %s", ", ".join(r.check.name for r in failed))
+    return len(failed) > 0
 
 
 class _UserCmdsWorker(QThread):

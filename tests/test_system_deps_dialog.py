@@ -127,6 +127,21 @@ def test_should_NOT_show_when_all_pass(tmp_path, monkeypatch):
     assert sdd.should_show_dialog() is False
 
 
+
+def test_should_show_logs_which_checks_failed(tmp_path, monkeypatch, caplog):
+    """The startup check can fail at login and pass seconds later, so the log
+    has to name the failing check: the dialog's own re-check may show none."""
+    monkeypatch.setattr(sdd, "_SKIP_MARKER", tmp_path / "nope")
+    monkeypatch.setattr(sdd, "project_version", lambda: "1.0.86")
+    check = _make_check(ok=False, severity=Severity.BLOCKING)
+    monkeypatch.setattr(sdd, "run_all_checks", lambda: [check])
+
+    with caplog.at_level("INFO", logger=sdd.log.name):
+        assert sdd.should_show_dialog() is True
+
+    assert "System deps check failed: x" in caplog.text
+
+
 # ── container.py delegation + defensive fallbacks ───────────────────────────
 #
 # system_deps_dialog used to carry its own copy of _running_in_container,

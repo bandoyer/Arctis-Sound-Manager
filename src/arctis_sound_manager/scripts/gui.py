@@ -511,12 +511,25 @@ def main():
     # install per matching distro. The OPTIONAL `gh` CLI never triggers
     # the dialog. Skip-marker written by the user is honoured so we don't
     # nag on every launch — it expires automatically on ASM upgrade.
-    def _check_deps():
+    #
+    # A check that fails at login can pass seconds later: the tray starts
+    # while PipeWire and the daemon are still setting up, and checks such as
+    # `pactl info` time out after 2 s. Showing the dialog then opened it with
+    # an empty list and "all checks now pass". So a failure is checked again
+    # a few times before the dialog appears.
+    _DEPS_RETRIES = 3
+    _DEPS_RETRY_MS = 5000
+
+    def _check_deps(retries_left: int = _DEPS_RETRIES):
         from arctis_sound_manager.gui.system_deps_dialog import (
             SystemDepsDialog, should_show_dialog,
         )
-        if should_show_dialog():
-            _exec_foreground(SystemDepsDialog())
+        if not should_show_dialog():
+            return
+        if retries_left > 0:
+            _queue_dialog(_DEPS_RETRY_MS, lambda: _check_deps(retries_left - 1))
+            return
+        _exec_foreground(SystemDepsDialog())
     _queue_dialog(2500, _check_deps)
 
     # -- Preset sync (new Sonar presets added since install) ------------------
