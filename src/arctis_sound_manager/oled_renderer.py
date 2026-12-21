@@ -229,7 +229,106 @@ class OledRenderer:
             pts = [(cx + 2, cy + 3), (cx - 3, cy + 9), (cx + 1, cy + 9), (cx - 4, y + s - 1)]
             draw.line(pts, fill=1, width=3)
 
-    _DEFAULT_DISPLAY_ORDER = ['sonar_mode', 'profile', 'eq', 'eq_chat', 'media', 'weather']
+    _DEFAULT_DISPLAY_ORDER = ['sonar_mode', 'spare_battery', 'profile', 'eq', 'eq_chat', 'media', 'weather']
+
+    @staticmethod
+    def _text_pixel_width(font: "ImageFont.FreeTypeFont | ImageFont.ImageFont", text: str) -> int:
+        """Horizontal extent of *text* in pixels, never under-reporting trailing pixels."""
+        length = math.ceil(font.getlength(text))
+        bbox = font.getbbox(text)
+        bbox_right = bbox[2] if bbox is not None else 0
+        return max(length, bbox_right)
+
+    @staticmethod
+    def _has_spare_battery(
+        show_spare_battery: bool,
+        spare_battery_percent: "int | None",
+        spare_battery_present: bool,
+    ) -> bool:
+        if not show_spare_battery:
+            return False
+        if spare_battery_percent is not None and spare_battery_percent > 0:
+            return True
+        return bool(spare_battery_present)
+
+    def _draw_horizontal_battery(
+        self, draw: ImageDraw.ImageDraw, x: int, y: int, width: int, height: int, percent: int
+    ) -> None:
+        """Draw a horizontal battery bar with a positive terminal tip on the right."""
+        tip_w = 2
+        body_w = max(8, width - tip_w)
+        # Body outline (matches _draw_battery_icon's 1px outline + 1px inner gap)
+        draw.rectangle([x, y, x + body_w - 1, y + height - 1], outline=1, fill=0)
+        fill_max = max(0, body_w - 4)
+        fill_w = max(0, int(fill_max * max(0, min(100, percent)) / 100))
+        if fill_w > 0 and height >= 5:
+            draw.rectangle([x + 2, y + 2, x + 2 + fill_w - 1, y + height - 3], fill=1)
+        tip_h = max(3, height - 4)
+        tip_y = y + (height - tip_h) // 2
+        draw.rectangle(
+            [x + body_w, tip_y, x + body_w + tip_w - 1, tip_y + tip_h - 1],
+            fill=1,
+        )
+
+    def _header_layout(
+        self,
+        show_time: bool,
+        show_battery: bool,
+        connected: bool,
+        time_str: str,
+        battery_percent: int,
+        sz_time: int,
+        sz_battery: int,
+    ) -> tuple[int, int, int, str, int, int]:
+        """Compute fitted header font sizes and geometry so time and battery never overlap.
+
+        Returns (eff_time, eff_bat, row_h, bat_label, icon_w, right_margin).
+        """
+        eff_time = sz_time
+        eff_bat = sz_battery
+
+        if not connected:
+            bat_label = "Offline"
+            icon_w = 0
+            right_margin = 2
+        else:
+            bat_label = f"{max(0, battery_percent)}%" if battery_percent >= 0 else "?%"
+            icon_w = 10  # 8px vertical icon + 2px gap
+            right_margin = 4
+
+        if show_time and show_battery:
+            min_gap = 4
+            while eff_time > 7 or eff_bat > 7:
+                time_w = self._text_pixel_width(_load_font(eff_time), time_str)
+                bat_w = icon_w + self._text_pixel_width(_load_font(eff_bat), bat_label)
+                if 1 + time_w + min_gap + bat_w + right_margin <= self.WIDTH:
+                    break
+                if eff_time > eff_bat:
+                    eff_time -= 1
+                elif eff_bat > eff_time:
+                    eff_bat -= 1
+                else:
+                    eff_time = max(7, eff_time - 1)
+                    eff_bat = max(7, eff_bat - 1)
+            row_h = max(eff_time, eff_bat, 14 if connected else 0)
+        elif show_time:
+            while eff_time > 7:
+                time_w = self._text_pixel_width(_load_font(eff_time), time_str)
+                if 1 + time_w + 1 <= self.WIDTH:
+                    break
+                eff_time -= 1
+            row_h = eff_time
+        elif show_battery:
+            while eff_bat > 7:
+                bat_w = icon_w + self._text_pixel_width(_load_font(eff_bat), bat_label)
+                if 1 + bat_w + right_margin <= self.WIDTH:
+                    break
+                eff_bat -= 1
+            row_h = max(eff_bat, 14 if connected else 0)
+        else:
+            row_h = 0
+
+        return eff_time, eff_bat, row_h, bat_label, icon_w, right_margin
 
     @staticmethod
     def _measure_text_pixels(font: "ImageFont.FreeTypeFont", text: str) -> int:
@@ -296,6 +395,9 @@ class OledRenderer:
         show_media: bool = False,
         now_playing: str = "",
         media_scroll_offset: int = 0,
+        show_spare_battery: bool = False,
+        spare_battery_percent: "int | None" = None,
+        spare_battery_present: bool = False,
         display_order: "list[str] | None" = None,
         font_sizes: "dict[str, int] | None" = None,
         eq_scroll_offset: int = 0,
@@ -318,22 +420,40 @@ class OledRenderer:
         sz_eq_chat    = max(7, min(30, fs.get('eq_chat',      8)))
         sz_sonar_mode = max(7, min(30, fs.get('sonar_mode',    8)))
         sz_media      = max(7, min(30, fs.get('media',         8)))
+        sz_spare      = max(7, min(30, fs.get('spare_battery', 8)))
 
-        font_time    = _load_font(sz_time)
-        font_battery = _load_font(sz_battery)
+        eff_time, eff_bat, header_row_h, bat_label, icon_w, right_margin = self._header_layout(
+            show_time=show_time,
+            show_battery=show_battery,
+            connected=connected,
+            time_str=time_str,
+            battery_percent=battery_percent,
+            sz_time=sz_time,
+            sz_battery=sz_battery,
+        )
+
+        font_time    = _load_font(eff_time)
+        font_battery = _load_font(eff_bat)
         font_profile = _load_font(sz_profile)
         font_eq      = _load_font(sz_eq)
         font_wtmp    = _load_font(sz_weather_tmp)
         font_eq_chat  = _load_font(sz_eq_chat)
         font_media    = _load_font(sz_media)
+        font_spare    = _load_font(sz_spare)
         font_small   = self._font  # city / labels always small
+
+        has_spare = self._has_spare_battery(
+            show_spare_battery, spare_battery_percent, spare_battery_present,
+        )
 
         natural_h = self._natural_height(
             show_time, show_battery, show_profile, show_eq, weather,
             show_sonar_mode=show_sonar_mode,
             show_eq_chat=show_eq_chat, eq_chat_preset=eq_chat_preset,
             show_media=show_media, now_playing=now_playing, sz_media=sz_media,
-            sz_time=sz_time, sz_battery=sz_battery, sz_profile=sz_profile,
+            show_spare_battery=has_spare, sz_spare=sz_spare,
+            sz_time=eff_time, sz_battery=eff_bat, header_row_h=header_row_h,
+            sz_profile=sz_profile,
             sz_eq=sz_eq, sz_weather_tmp=sz_weather_tmp,
             sz_sonar_mode=sz_sonar_mode, sz_eq_chat=sz_eq_chat,
             display_order=order,
@@ -352,19 +472,15 @@ class OledRenderer:
             bat_left = self.WIDTH  # left edge of battery area (fallback = far right)
 
             if show_battery:
+                bat_label_w = self._text_pixel_width(font_battery, bat_label)
+                label_y = y + max(0, (header_row_h - eff_bat) // 2)
                 if not connected:
-                    offline_label = "Offline"
-                    offline_w = int(font_battery.getlength(offline_label))
-                    bat_left = self.WIDTH - offline_w - 2
-                    draw.text((bat_left, y), offline_label, font=font_battery, fill=1)
+                    bat_left = self.WIDTH - bat_label_w - right_margin
+                    draw.text((bat_left, label_y), bat_label, font=font_battery, fill=1)
                 else:
-                    bat_label = f"{max(0, battery_percent)}%" if battery_percent >= 0 else "?%"
-                    bat_label_w = int(font_battery.getlength(bat_label))
-                    icon_w = 10  # 8px vertical icon + 2px gap
-                    bat_x = self.WIDTH - icon_w - bat_label_w - 4
+                    bat_x = self.WIDTH - icon_w - bat_label_w - right_margin
                     bat_left = bat_x
-                    icon_y = y + max(0, (sz_time - 14) // 2)
-                    label_y = y + max(0, (sz_time - sz_battery) // 2)
+                    icon_y = y + max(0, (header_row_h - 14) // 2)
                     self._draw_battery_icon(
                         draw, bat_x, icon_y,
                         battery_percent if battery_percent >= 0 else 0, charging, blink_state
@@ -377,35 +493,55 @@ class OledRenderer:
 
             # Mic icon: right-aligned just left of battery, vertically centred on time row
             if show_mic_status and mic_status and show_time:
-                mic_size = max(6, min(sz_time, fs.get('mic', 12)))
+                mic_size = max(6, min(header_row_h, fs.get('mic', 12)))
                 mic_w_approx = max(4, mic_size * 57 // 100)
                 mic_x = bat_left - mic_w_approx - 5
-                time_text_right = int(font_time.getlength(time_str)) + 8
+                time_text_right = 1 + self._text_pixel_width(font_time, time_str) + 7
                 if mic_x >= time_text_right:
-                    mic_y = y + max(0, (sz_time - mic_size) // 2)
+                    mic_y = y + max(0, (header_row_h - mic_size) // 2)
                     self._draw_mic_icon(draw, mic_x, mic_y, mic_size, mic_status == "muted")
                     top_row_right = mic_x
 
             if show_time:
-                draw.text((1, y - 1), time_str, font=font_time, fill=1)
+                time_y = y - 1 + max(0, (header_row_h - eff_time) // 2)
+                draw.text((1, time_y), time_str, font=font_time, fill=1)
                 # EQ-mode badge (S = Sonar, C = Custom EQ) placed to the RIGHT of
                 # the time with a clear gap, vertically centred on the time row.
                 if show_sonar_mode:
-                    mode_size = max(7, min(sz_time, sz_sonar_mode))
-                    mode_x = 1 + int(font_time.getlength(time_str)) + 10
-                    mode_y = y + max(0, (sz_time - mode_size) // 2)
+                    mode_size = max(7, min(header_row_h, sz_sonar_mode))
+                    mode_x = 1 + self._text_pixel_width(font_time, time_str) + 10
+                    mode_y = y + max(0, (header_row_h - mode_size) // 2)
                     if mode_x + mode_size + 4 <= top_row_right:
                         self._draw_eq_mode_icon(draw, mode_x, mode_y, eq_mode, mode_size)
-                y += sz_time + 2
-            else:
-                y += sz_battery + 2
+            y += header_row_h + 2
             draw.line([(0, y), (self.WIDTH - 1, y)], fill=1)
             y += 3
             header_h = y  # everything above this y is fixed (not scrolled)
 
         # Orderable elements
         for element in order:
-            if element == 'profile' and show_profile:
+            if element == 'spare_battery' and has_spare:
+                if spare_battery_percent is not None and spare_battery_percent > 0:
+                    spare_text = f"Spare: {spare_battery_percent}%"
+                    draw.text((1, y), spare_text, font=font_spare, fill=1)
+                    text_w = self._text_pixel_width(font_spare, spare_text)
+                    avail_w = (self.WIDTH - 2) - (1 + text_w + 4)
+                    if avail_w >= 18:
+                        bar_w = min(44, avail_w)
+                        bbox = font_spare.getbbox(spare_text)
+                        glyph_top = y + (bbox[1] if bbox is not None else 0)
+                        glyph_bottom = y + (bbox[3] if bbox is not None else sz_spare)
+                        glyph_h = max(7, glyph_bottom - glyph_top)
+                        bar_h = max(7, min(glyph_h + 1, 11))
+                        bar_x = self.WIDTH - 2 - bar_w
+                        bar_y = max(y, (glyph_top + glyph_bottom - bar_h) // 2)
+                        self._draw_horizontal_battery(
+                            draw, bar_x, bar_y, bar_w, bar_h, spare_battery_percent,
+                        )
+                else:
+                    draw.text((1, y), "Spare: In base", font=font_spare, fill=1)
+                y += sz_spare + 3
+            elif element == 'profile' and show_profile:
                 draw.text((1 - profile_scroll_offset, y), f"Profile: {active_profile}", font=font_profile, fill=1)
                 y += sz_profile + 3
             elif element == 'eq' and show_eq and eq_preset:
@@ -474,18 +610,25 @@ class OledRenderer:
         sz_profile: int = 8, sz_eq: int = 8, sz_weather_tmp: int = _FONT_BIG_SIZE,
         sz_sonar_mode: int = 8, sz_eq_chat: int = 8,
         show_media: bool = False, now_playing: str = "", sz_media: int = 8,
+        show_spare_battery: bool = False, sz_spare: int = 8,
+        header_row_h: "int | None" = None,
         display_order: "list[str] | None" = None,
         show_weather_city: bool = False,
     ) -> int:
         y = 1
         if show_time or show_battery:
-            top_row = sz_time + 2 if show_time else sz_battery + 2
+            if header_row_h is not None:
+                top_row = header_row_h + 2
+            else:
+                top_row = sz_time + 2 if show_time else sz_battery + 2
             # Mirror render_status_image exactly: time row + 3px separator zone.
             # (The 1px separator line is drawn inside that 3px gap, not on top.)
             y += top_row + 3
         order = display_order if display_order is not None else self._DEFAULT_DISPLAY_ORDER
         for element in order:
-            if element == 'profile' and show_profile:
+            if element == 'spare_battery' and show_spare_battery:
+                y += sz_spare + 3
+            elif element == 'profile' and show_profile:
                 y += sz_profile + 3
             elif element == 'eq' and show_eq:
                 y += sz_eq + 3

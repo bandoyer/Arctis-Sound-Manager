@@ -481,6 +481,7 @@ class GeneralSettings(JsonSerializable):
     # Which elements to show on the custom OLED display
     oled_show_time: bool = True
     oled_show_battery: bool = True
+    oled_show_spare_battery: bool = True
     oled_show_profile: bool = True
     oled_show_eq: bool = True
     oled_show_mic_status: bool = True
@@ -506,6 +507,7 @@ class GeneralSettings(JsonSerializable):
     oled_font_eq: int = 8
     oled_font_eq_chat: int = 8
     oled_font_media: int = 8
+    oled_font_spare_battery: int = 8
     oled_font_sonar_mode: int = 8
     oled_font_weather_temp: int = 20
 
@@ -594,6 +596,7 @@ class GeneralSettings(JsonSerializable):
         ConfigSetting('oled_show_time', SettingType.TOGGLE, True, values={ 'on': True, 'off': False, 'off_label': 'off', 'on_label': 'on' }),
         ConfigSetting('oled_time_24h', SettingType.TOGGLE, True, values={ 'on': True, 'off': False, 'off_label': 'off', 'on_label': 'on' }),
         ConfigSetting('oled_show_battery', SettingType.TOGGLE, True, values={ 'on': True, 'off': False, 'off_label': 'off', 'on_label': 'on' }),
+        ConfigSetting('oled_show_spare_battery', SettingType.TOGGLE, True, values={ 'on': True, 'off': False, 'off_label': 'off', 'on_label': 'on' }),
         ConfigSetting('oled_show_profile', SettingType.TOGGLE, True, values={ 'on': True, 'off': False, 'off_label': 'off', 'on_label': 'on' }),
         ConfigSetting('oled_show_eq', SettingType.TOGGLE, True, values={ 'on': True, 'off': False, 'off_label': 'off', 'on_label': 'on' }),
         ConfigSetting('oled_show_mic_status', SettingType.TOGGLE, True, values={ 'on': True, 'off': False, 'off_label': 'off', 'on_label': 'on' }),
@@ -603,7 +606,7 @@ class GeneralSettings(JsonSerializable):
         ConfigSetting('oled_show_weather_city', SettingType.TOGGLE, True, values={ 'on': True, 'off': False, 'off_label': 'off', 'on_label': 'on' }),
     ]
 
-    _DEFAULT_DISPLAY_ORDER = ['sonar_mode', 'profile', 'eq', 'eq_chat', 'media', 'weather']
+    _DEFAULT_DISPLAY_ORDER = ['sonar_mode', 'spare_battery', 'profile', 'eq', 'eq_chat', 'media', 'weather']
 
     def __init__(self, **kwargs):
         self.oled_display_order = list(self._DEFAULT_DISPLAY_ORDER)

@@ -496,6 +496,15 @@ class OledManager:
         # it is fixed here because the next one might.
         power_raw = parsed.get("headset_power_status")
         battery = int(parsed.get("headset_battery_charge", -1))
+        spare_raw = parsed.get("charge_slot_battery_charge")
+        spare_battery: int | None = (
+            int(spare_raw) if isinstance(spare_raw, (int, float)) else None
+        )
+        spare_slot_raw = parsed.get("charge_slot_battery")
+        spare_battery_present = (
+            isinstance(spare_slot_raw, str)
+            and spare_slot_raw.strip().lower() == "battery_in_base"
+        )
         power = normalize_power_value(power_raw)
         # Kept as a literal: 'cable_charging' is one dialect's word for "on, and
         # on its stand", and normalizing it to ON deliberately loses the detail
@@ -582,17 +591,21 @@ class OledManager:
             eq_chat_preset=eq_chat_preset,
             show_media=gs.oled_show_media,
             now_playing=now_playing,
+            show_spare_battery=getattr(gs, "oled_show_spare_battery", True),
+            spare_battery_percent=spare_battery,
+            spare_battery_present=spare_battery_present,
             display_order=gs.oled_display_order,
             font_sizes={
-                'time':         gs.oled_font_time,
-                'battery':      gs.oled_font_battery,
-                'mic':          gs.oled_font_mic,
-                'profile':      gs.oled_font_profile,
-                'eq':           gs.oled_font_eq,
-                'eq_chat':      gs.oled_font_eq_chat,
-                'media':        gs.oled_font_media,
-                'sonar_mode':   gs.oled_font_sonar_mode,
-                'weather_temp': gs.oled_font_weather_temp,
+                'time':          gs.oled_font_time,
+                'battery':       gs.oled_font_battery,
+                'mic':           gs.oled_font_mic,
+                'profile':       gs.oled_font_profile,
+                'eq':            gs.oled_font_eq,
+                'eq_chat':       gs.oled_font_eq_chat,
+                'media':         gs.oled_font_media,
+                'spare_battery': getattr(gs, "oled_font_spare_battery", 8),
+                'sonar_mode':    gs.oled_font_sonar_mode,
+                'weather_temp':  gs.oled_font_weather_temp,
             },
         )
         image, header_h = self._renderer.render_status_image(
