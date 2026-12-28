@@ -31,6 +31,13 @@ than from the profile.
 
 Errors are raised as usb.core.USBError with the OS errno, so the existing
 ENODEV / EIO / EBUSY handling sees what it always saw.
+
+A headset that stops answering must not be written to over and over. The
+kernel waits 5 s for each write and holds a lock meanwhile that opening *any*
+/dev/hidraw* on the machine needs, so every program that looks at the
+keyboards and mice stalls: Proton took over a minute longer to start a game.
+After a few unanswered writes in a row the transport refuses further ones
+(DeviceNotAnswering) and only tries a single one now and then.
 """
 
 from __future__ import annotations
@@ -40,6 +47,7 @@ import fcntl
 import logging
 import os
 import select
+import threading
 import time
 from pathlib import Path
 from typing import Callable, Iterable
@@ -52,6 +60,11 @@ _SYS_USB = Path('/sys/bus/usb/devices')
 # How long reopen() waits for a replaced node to appear and for udev to give
 # it the rules' MODE (the kernel creates it root 0600).
 _REOPEN_WAIT_S = 2.0
+# Unanswered writes in a row before writing pauses, and how long the pause
+# lasts: doubled after every try that goes unanswered too, up to the maximum.
+_TIMEOUTS_BEFORE_PAUSE = 3
+_PAUSE_FIRST_S = 30.0
+_PAUSE_MAX_S = 300.0
 
 #: Written by the daemon at each acquisition (CoreEngine._record_usb_transport),
 #: read by the bug report: which transport was asked for, which one is active.
@@ -120,11 +133,100 @@ def _sysfs_hid_dir(node: Path) -> Path:
     return Path('/sys/class/hidraw') / node.name / 'device'
 
 
+class DeviceNotAnswering(usb.core.USBError):
+    """Not sent: the headset left the last writes unanswered (see _PAUSE_*)."""
+
+    def __init__(self) -> None:
+        super().__init__("the headset is not answering, writes are paused",
+                         errno=errno.ETIMEDOUT)
+
+
+class _Path:
+    """How one kind of report has been doing."""
+
+    def __init__(self) -> None:
+        self.timeouts = 0
+        self.last_timed_out = False
+        self.pause_s = 0.0      # 0 while the headset answers
+        self.next_try = 0.0
+
+
+class SilenceGuard:
+    """Decides whether a write may go out, from how the last ones ended.
+
+    Counted per kind of report ("output", "feature"), because a headset can
+    ignore one kind and still take the other: a Nova Pro Wireless playing sound
+    takes screen updates (feature) but no output reports. With one count for
+    both, every screen update ended the pause the commands needed.
+
+    Belongs to the headset, not to a transport: a reconnect to one that is
+    still stuck must not start counting from zero again.
+    """
+
+    def __init__(self, on_recovered: Callable[[], None] | None = None):
+        self._lock = threading.Lock()
+        self._on_recovered = on_recovered
+        self._paths: dict[str, _Path] = {}
+
+    def _path(self, kind: str) -> _Path:
+        return self._paths.setdefault(kind, _Path())
+
+    def before(self, kind: str) -> None:
+        """Raise DeviceNotAnswering during a pause; let one write through
+        when it is over, and hold the others back until that one is done."""
+        with self._lock:
+            path = self._path(kind)
+            if path.pause_s:
+                now = time.monotonic()
+                if now < path.next_try:
+                    raise DeviceNotAnswering()
+                path.next_try = now + path.pause_s
+            elif path.last_timed_out and any(p.pause_s for p in self._paths.values()):
+                # This kind went unanswered too: the headset is silent altogether.
+                raise DeviceNotAnswering()
+
+    def reconnected(self) -> None:
+        """Let one write through right away: a USB reset may have helped."""
+        with self._lock:
+            for path in self._paths.values():
+                path.next_try = 0.0
+
+    def answered(self, kind: str) -> None:
+        with self._lock:
+            was_paused = self._path(kind).pause_s > 0
+            self._paths[kind] = _Path()
+        if was_paused:
+            logger.info("hidraw: the headset answers again — writes resumed")
+            if self._on_recovered is not None:
+                self._on_recovered()
+
+    def timed_out(self, kind: str, answer_expected: bool = True) -> None:
+        with self._lock:
+            path = self._path(kind)
+            path.last_timed_out = True
+            if not answer_expected:
+                return
+            path.timeouts += 1
+            if path.timeouts < _TIMEOUTS_BEFORE_PAUSE:
+                return
+            first = not path.pause_s
+            path.pause_s = _PAUSE_FIRST_S if first else min(path.pause_s * 2, _PAUSE_MAX_S)
+            path.next_try = time.monotonic() + path.pause_s
+            pause, missed = path.pause_s, path.timeouts
+        if first:
+            logger.warning(
+                "hidraw: the headset left %d writes in a row unanswered (%s reports) — "
+                "pausing, next try in %.0f s", missed, kind, pause)
+        else:
+            logger.info("hidraw: the headset still does not answer — next try in %.0f s", pause)
+
+
 class HidrawTransport:
     """Open hidraw nodes for one headset, keyed by USB interface number."""
 
     def __init__(self, nodes: dict[int, Path],
-                 locate: Callable[[int], Path | None] | None = None):
+                 locate: Callable[[int], Path | None] | None = None,
+                 guard: SilenceGuard | None = None):
         self.nodes = dict(nodes)
         self._fds: dict[int, int] = {}
         self._numbered: dict[int, bool] = {}
@@ -132,6 +234,7 @@ class HidrawTransport:
         # node cannot be reopened (#383).
         self._locate = locate
         self._reopens = 0
+        self._guard = guard or SilenceGuard()
         try:
             for iface, node in self.nodes.items():
                 self._fds[iface] = os.open(node, os.O_RDWR | os.O_CLOEXEC)
@@ -242,19 +345,37 @@ class HidrawTransport:
                     raise usb.core.USBError(str(e2), errno=e2.errno) from e2
             raise usb.core.USBError(str(e), errno=e.errno) from e
 
+    def _send(self, kind: str, iface: int, op: Callable[[int], object],
+              answer_expected: bool = True):
+        """_call() for whatever the headset has to answer, held back while it
+        does not. *answer_expected* False: a timeout says nothing about this
+        write (the wired GameDAC never acknowledges its screen, #197)."""
+        self._guard.before(kind)
+        try:
+            result = self._call(iface, op)
+        except usb.core.USBError as e:
+            if e.errno == errno.ETIMEDOUT:
+                self._guard.timed_out(kind, answer_expected)
+            raise
+        self._guard.answered(kind)
+        return result
+
     def _framed(self, iface: int, data: list[int] | bytes) -> bytes:
         """ASM's frame with the report number hidraw expects in front."""
         data = bytes(b & 0xFF for b in data)
         return data if self.uses_report_ids(iface) else b'\x00' + data
 
-    def write_output(self, iface: int, data: list[int] | bytes) -> int:
-        return self._call(iface, lambda fd: os.write(fd, self._framed(iface, data)))
+    def write_output(self, iface: int, data: list[int] | bytes, *,
+                     answer_expected: bool = True) -> int:
+        return self._send('output', iface, lambda fd: os.write(fd, self._framed(iface, data)),
+                          answer_expected)
 
-    def send_feature(self, iface: int, data: list[int] | bytes) -> None:
+    def send_feature(self, iface: int, data: list[int] | bytes, *,
+                     answer_expected: bool = True) -> None:
         def op(fd: int) -> None:
             buf = bytearray(self._framed(iface, data))
             fcntl.ioctl(fd, HIDIOCSFEATURE(len(buf)), buf)
-        self._call(iface, op)
+        self._send('feature', iface, op, answer_expected)
 
     def get_feature(self, iface: int, report_id: int, size: int) -> list[int]:
         """A feature report as GET_REPORT returns it: report id first when
@@ -264,7 +385,7 @@ class HidrawTransport:
             buf[0] = report_id & 0xFF
             n = fcntl.ioctl(fd, HIDIOCGFEATURE(len(buf)), buf, True)
             return bytes(buf[:n]) if isinstance(n, int) and n > 0 else bytes(buf)
-        data = self._call(iface, op)
+        data = self._send('feature', iface, op)
         return list(data if self.uses_report_ids(iface) else data[1:])
 
     def read(self, iface: int, size: int, timeout_ms: int) -> list[int]:

@@ -35,6 +35,14 @@ device:
   # honest here; a wrong page would be used to choose between vendor interfaces.
 
   command_interface_index: [4, 0] # bInterfaceNumber, bAlternateSetting
+  # As feature reports, not through the interrupt OUT endpoint: while a sound
+  # stream is open on the base station it takes no output report at all (each
+  # one times out after 5 s, on the interrupt and the control pipe alike) until
+  # the stream closes. The same frame as a feature report is answered within
+  # milliseconds, stream or not. Measured on a 0x12e0, firmware 1.30: status,
+  # audio and screen queries, and writing the mic LED brightness.
+  command_transport: ctrl_feature
+  command_report_id: 0x06
   listen_interface_indexes: [4] # bInterfaceNumber
 
   device_init:
