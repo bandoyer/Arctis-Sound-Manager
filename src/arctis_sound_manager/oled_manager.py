@@ -774,9 +774,9 @@ class OledManager:
                     if hidraw is not None:
                         # Same report, through the kernel's HID driver.
                         if report_type == _OLED_REPORT_TYPE_FEATURE:
-                            hidraw.send_feature(self._oled_interface, packet)
+                            hidraw.send_feature(self._oled_interface, packet, answer_expected=False)
                         else:
-                            hidraw.write_output(self._oled_interface, packet)
+                            hidraw.write_output(self._oled_interface, packet, answer_expected=False)
                     else:
                         usb_device.ctrl_transfer(
                             bmRequestType, 0x09,

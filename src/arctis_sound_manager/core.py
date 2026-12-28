@@ -30,7 +30,8 @@ from arctis_sound_manager.constants import (PULSE_AUX_NODE_NAME,
                                             PULSE_GAME_NODE_NAME,
                                             PULSE_MEDIA_NODE_NAME,
                                             STEELSERIES_VENDOR_ID)
-from arctis_sound_manager.hidraw_transport import (USB_TRANSPORT_STATE_FILE, HidrawTransport,
+from arctis_sound_manager.hidraw_transport import (USB_TRANSPORT_STATE_FILE, DeviceNotAnswering,
+                                                   HidrawTransport, SilenceGuard,
                                                    find_hidraw_nodes)
 from arctis_sound_manager.loopback_manager import (LoopbackManager, make_specs,
                                                    current_pipewire_socket_signature)
@@ -4592,6 +4593,8 @@ class CoreEngine:
                     wValue = (report_type << 8) | (report_id & 0xFF)
                     wIndex = self._command_interface_number()
                     self.usb_device.ctrl_transfer(bmRequestType, 0x09, wValue, wIndex, command_lst)
+        except DeviceNotAnswering:
+            return False  # the transport said so once, when it paused
         except usb.core.USBError as e:
             # ENOENT means the interface this profile names does not exist on
             # this device, and no retry on the same number will ever work. The
@@ -4645,6 +4648,8 @@ class CoreEngine:
                     self.usb_device.ctrl_transfer(
                         bmRequestType, 0x09, (0x03 << 8) | (data[0] & 0xFF),
                         self._command_interface_number(), data)
+        except DeviceNotAnswering:
+            return False
         except usb.core.USBError as e:
             self.logger.warning("Error sending feature report 0x%02x: %s",
                                 data[1] if len(data) > 1 else 0, e)
@@ -4668,6 +4673,8 @@ class CoreEngine:
                 return list(self.usb_device.ctrl_transfer(
                     bmRequestType, 0x01, (0x03 << 8) | (report_id & 0xFF),
                     self._command_interface_number(), size, timeout=1000))
+        except DeviceNotAnswering:
+            return None
         except usb.core.USBError as e:
             self.logger.warning("Error reading feature report 0x%02x: %s", report_id, e)
             return None
@@ -5352,6 +5359,21 @@ class CoreEngine:
             interfaces.add(config.oled.interface)
         return interfaces
 
+    def _silence_guard_for(self, usb_device: TypedDevice) -> SilenceGuard:
+        """The same guard for as long as the same headset stays plugged in.
+
+        A replug gives it a new USB address, and with it a new guard.
+        """
+        plugged_in = (getattr(usb_device, 'bus', None), getattr(usb_device, 'address', None))
+        known, guard = getattr(self, '_silence_guard', (None, None))
+        if guard is None or known != plugged_in:
+            # A setting changed during a pause was not sent: send them all again.
+            guard = SilenceGuard(on_recovered=self._schedule_settings_replay)
+            self._silence_guard = (plugged_in, guard)
+        else:
+            guard.reconnected()
+        return guard
+
     def _open_hidraw(self, usb_device: TypedDevice, config: DeviceConfiguration) -> bool:
         """Open the headset's hidraw nodes instead of claiming it.
 
@@ -5385,7 +5407,8 @@ class CoreEngine:
                     bus = getattr(usb_device, 'bus', None)
                     ports = getattr(usb_device, 'port_numbers', None)
                     self._hidraw = HidrawTransport(
-                        nodes, locate=lambda i: find_hidraw_nodes(bus, ports, [i]).get(i))
+                        nodes, locate=lambda i: find_hidraw_nodes(bus, ports, [i]).get(i),
+                        guard=self._silence_guard_for(usb_device))
                     break
                 except OSError as e:
                     error = e
