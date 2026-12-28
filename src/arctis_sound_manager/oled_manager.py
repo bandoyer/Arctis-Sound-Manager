@@ -23,7 +23,7 @@ from arctis_sound_manager.oled_protocol import OledProtocol, SiberiaOledProtocol
 from arctis_sound_manager.power_status import (HeadsetPower,
                                                normalize_power_value)
 from arctis_sound_manager.weather_service import WeatherData, WeatherService
-from arctis_sound_manager.config import parsed_status
+from arctis_sound_manager.config import CommandTransport, parsed_status
 from arctis_sound_manager import profile_manager
 from arctis_sound_manager.pw_utils import playing_channels
 
@@ -193,6 +193,13 @@ class OledManager:
         # (0x0300 → 0x03 Feature; 0x0200 → 0x02 Output).  The actual wValue
         # passed to ctrl_transfer is recomputed per-packet in _send_oled_packet.
         self._oled_frame_report_type: int = (self._oled_wvalue >> 8) & 0xFF
+        # Control packets (brightness, return-to-ui) are output reports, except
+        # on a base station whose commands have to be feature reports: a Nova
+        # Pro Wireless takes no output report while it plays sound.
+        transport = getattr(core.device_config, 'command_transport', None)
+        self._oled_control_report_type: int = (
+            _OLED_REPORT_TYPE_FEATURE if transport == CommandTransport.CTRL_FEATURE
+            else _OLED_REPORT_TYPE_OUTPUT)
         self._reload_on_exit: bool = bool(oled_cfg is not None and oled_cfg.reload_on_exit)
 
         if oled_cfg is not None and oled_cfg.protocol == 'siberia_840':
@@ -736,7 +743,8 @@ class OledManager:
 
         Args:
             packet:  Raw byte list (first byte is the report id).
-            control: True for brightness/return-to-ui (Output report, type 0x02);
+            control: True for brightness/return-to-ui (Output report, type 0x02,
+                     or whatever type the commands of this device go out as);
                      False (default) for image frames (Feature report, type 0x03).
                      The distinction is required by the Wired GameDAC Gen 2 firmware
                      (issue #76, derived from ggoled reference implementation).
@@ -749,7 +757,7 @@ class OledManager:
             only logs at DEBUG to avoid per-packet spam.
         """
         # wValue = (report_type << 8) | report_id — correct HID SET_REPORT semantics.
-        report_type = _OLED_REPORT_TYPE_OUTPUT if control else self._oled_frame_report_type
+        report_type = self._oled_control_report_type if control else self._oled_frame_report_type
         wvalue = _compute_wvalue(report_type, self._oled_report_id)
 
         bmRequestType = usb.util.build_request_type(

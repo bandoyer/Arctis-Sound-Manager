@@ -231,3 +231,19 @@ def test_nova_pro_wireless_commands_go_out_as_feature_reports():
     assert engine.send_command([0x06, 0xB0], endpoint) is True
     engine._hidraw.write_output.assert_not_called()
     engine._hidraw.send_feature.assert_called_once_with(4, [0x06, 0xB0] + [0] * 62)
+
+
+@pytest.mark.parametrize("profile, sent_with, not_with", [
+    ("nova_pro_wireless", "send_feature", "write_output"),
+    ("arctis_nova_pro_wired", "write_output", "send_feature"),   # #76: rejects anything else
+])
+def test_screen_brightness_goes_out_the_way_the_commands_do(profile, sent_with, not_with):
+    pytest.importorskip("PIL")
+    from ruamel.yaml import YAML
+    from arctis_sound_manager.oled_manager import OledManager
+    path = Path(hidraw_transport.__file__).parent / "devices" / f"{profile}.yaml"
+    core = MagicMock(device_config=DeviceConfiguration(YAML(typ="safe").load(path)),
+                     _usb_write_lock=threading.Lock(), _hidraw=MagicMock(spec=HidrawTransport))
+    OledManager(core).set_brightness(5)
+    getattr(core._hidraw, sent_with).assert_called_once()
+    getattr(core._hidraw, not_with).assert_not_called()
