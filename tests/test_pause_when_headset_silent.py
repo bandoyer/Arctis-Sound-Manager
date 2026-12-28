@@ -18,7 +18,7 @@ import pytest
 import usb.core
 
 from arctis_sound_manager import hidraw_transport
-from arctis_sound_manager.config import CommandTransport
+from arctis_sound_manager.config import CommandTransport, DeviceConfiguration
 from arctis_sound_manager.core import CoreEngine
 from arctis_sound_manager.hidraw_transport import DeviceNotAnswering, HidrawTransport
 
@@ -154,10 +154,26 @@ def test_the_screen_is_held_back_too_while_commands_go_unanswered(headset):
     for _ in range(3):
         headset.write()
     assert headset.write(answer_expected=False) == "held back"
+    with pytest.raises(usb.core.USBError) as first:     # its own first try
+        headset.transport.send_feature(4, [0x06], answer_expected=False)
+    assert not isinstance(first.value, DeviceNotAnswering)
     with pytest.raises(DeviceNotAnswering):
         headset.transport.send_feature(4, [0x06], answer_expected=False)
     with pytest.raises(DeviceNotAnswering):
         headset.transport.get_feature(4, 0x06, 64)
+
+
+def test_screen_updates_that_get_through_do_not_end_the_pause(headset):
+    """A Nova Pro Wireless playing sound: no output report gets through,
+    every feature report does."""
+    results = []
+    for _ in range(10):
+        results.append(headset.write())
+        headset.silent = False
+        headset.transport.send_feature(4, [0x06, 0x93], answer_expected=False)
+        headset.silent = True
+    assert results == [errno.ETIMEDOUT] * 3 + ["held back"] * 7
+    assert headset.recovered == 0
 
 
 def test_only_one_thread_gets_to_try_after_the_pause(headset):
@@ -168,7 +184,7 @@ def test_only_one_thread_gets_to_try_after_the_pause(headset):
 
     def one():
         try:
-            guard.before()
+            guard.before("output")
             passed.append(1)
         except DeviceNotAnswering:
             pass
@@ -195,6 +211,23 @@ def test_commands_held_back_fail_without_a_log_line_each(headset, caplog):
         assert [engine.send_command([0x06, 0xB0], 0) for _ in range(20)] == [False] * 20
         assert engine.send_feature_report([0x06], 8) is False
         assert engine.get_feature_report(0x06, 8) is None
-    assert headset.tries == 3
+    assert headset.tries == 4      # three commands, one feature report
     assert sum("Error sending command" in r.message for r in caplog.records) == 3
     assert sum("pausing" in r.message for r in caplog.records) == 1
+
+
+def test_nova_pro_wireless_commands_go_out_as_feature_reports():
+    """The base takes no output report while it plays sound."""
+    from ruamel.yaml import YAML
+    path = Path(hidraw_transport.__file__).parent / "devices" / "nova_pro_wireless.yaml"
+    config = DeviceConfiguration(YAML(typ="safe").load(path))
+    engine = CoreEngine.__new__(CoreEngine)
+    engine.device_config, engine.usb_device = config, MagicMock()
+    engine._usb_write_lock, engine._last_usb_write_monotonic = threading.Lock(), 0.0
+    engine._untagged_requests_pending = []
+    engine._command_interface_number = lambda: 4
+    engine._hidraw = MagicMock(spec=HidrawTransport)
+    endpoint = engine.get_command_endpoint_address()
+    assert engine.send_command([0x06, 0xB0], endpoint) is True
+    engine._hidraw.write_output.assert_not_called()
+    engine._hidraw.send_feature.assert_called_once_with(4, [0x06, 0xB0] + [0] * 62)

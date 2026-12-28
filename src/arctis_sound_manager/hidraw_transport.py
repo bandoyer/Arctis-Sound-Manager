@@ -141,8 +141,23 @@ class DeviceNotAnswering(usb.core.USBError):
                          errno=errno.ETIMEDOUT)
 
 
+class _Path:
+    """How one kind of report has been doing."""
+
+    def __init__(self) -> None:
+        self.timeouts = 0
+        self.last_timed_out = False
+        self.pause_s = 0.0      # 0 while the headset answers
+        self.next_try = 0.0
+
+
 class SilenceGuard:
     """Decides whether a write may go out, from how the last ones ended.
+
+    Counted per kind of report ("output", "feature"), because a headset can
+    ignore one kind and still take the other: a Nova Pro Wireless playing sound
+    takes screen updates (feature) but no output reports. With one count for
+    both, every screen update ended the pause the commands needed.
 
     Belongs to the headset, not to a transport: a reconnect to one that is
     still stuck must not start counting from zero again.
@@ -151,49 +166,57 @@ class SilenceGuard:
     def __init__(self, on_recovered: Callable[[], None] | None = None):
         self._lock = threading.Lock()
         self._on_recovered = on_recovered
-        self._timeouts = 0
-        self._pause_s = 0.0      # 0 while the headset answers
-        self._next_try = 0.0
+        self._paths: dict[str, _Path] = {}
 
-    def before(self) -> None:
+    def _path(self, kind: str) -> _Path:
+        return self._paths.setdefault(kind, _Path())
+
+    def before(self, kind: str) -> None:
         """Raise DeviceNotAnswering during a pause; let one write through
         when it is over, and hold the others back until that one is done."""
         with self._lock:
-            if not self._pause_s:
-                return
-            now = time.monotonic()
-            if now < self._next_try:
+            path = self._path(kind)
+            if path.pause_s:
+                now = time.monotonic()
+                if now < path.next_try:
+                    raise DeviceNotAnswering()
+                path.next_try = now + path.pause_s
+            elif path.last_timed_out and any(p.pause_s for p in self._paths.values()):
+                # This kind went unanswered too: the headset is silent altogether.
                 raise DeviceNotAnswering()
-            self._next_try = now + self._pause_s
 
     def reconnected(self) -> None:
         """Let one write through right away: a USB reset may have helped."""
         with self._lock:
-            self._next_try = 0.0
+            for path in self._paths.values():
+                path.next_try = 0.0
 
-    def answered(self) -> None:
+    def answered(self, kind: str) -> None:
         with self._lock:
-            was_paused = self._pause_s > 0
-            self._timeouts, self._pause_s = 0, 0.0
+            was_paused = self._path(kind).pause_s > 0
+            self._paths[kind] = _Path()
         if was_paused:
             logger.info("hidraw: the headset answers again — writes resumed")
             if self._on_recovered is not None:
                 self._on_recovered()
 
-    def timed_out(self) -> None:
+    def timed_out(self, kind: str, answer_expected: bool = True) -> None:
         with self._lock:
-            self._timeouts += 1
-            if self._timeouts < _TIMEOUTS_BEFORE_PAUSE:
+            path = self._path(kind)
+            path.last_timed_out = True
+            if not answer_expected:
                 return
-            first = not self._pause_s
-            self._pause_s = _PAUSE_FIRST_S if first else min(self._pause_s * 2, _PAUSE_MAX_S)
-            self._next_try = time.monotonic() + self._pause_s
-            pause = self._pause_s
+            path.timeouts += 1
+            if path.timeouts < _TIMEOUTS_BEFORE_PAUSE:
+                return
+            first = not path.pause_s
+            path.pause_s = _PAUSE_FIRST_S if first else min(path.pause_s * 2, _PAUSE_MAX_S)
+            path.next_try = time.monotonic() + path.pause_s
+            pause, missed = path.pause_s, path.timeouts
         if first:
             logger.warning(
-                "hidraw: the headset left %d writes in a row unanswered — pausing, next try "
-                "in %.0f s. If this lasts, replug its USB cable or run `asm-cli usb reset`.",
-                self._timeouts, pause)
+                "hidraw: the headset left %d writes in a row unanswered (%s reports) — "
+                "pausing, next try in %.0f s", missed, kind, pause)
         else:
             logger.info("hidraw: the headset still does not answer — next try in %.0f s", pause)
 
@@ -322,18 +345,19 @@ class HidrawTransport:
                     raise usb.core.USBError(str(e2), errno=e2.errno) from e2
             raise usb.core.USBError(str(e), errno=e.errno) from e
 
-    def _send(self, iface: int, op: Callable[[int], object], answer_expected: bool = True):
+    def _send(self, kind: str, iface: int, op: Callable[[int], object],
+              answer_expected: bool = True):
         """_call() for whatever the headset has to answer, held back while it
         does not. *answer_expected* False: a timeout says nothing about this
         write (the wired GameDAC never acknowledges its screen, #197)."""
-        self._guard.before()
+        self._guard.before(kind)
         try:
             result = self._call(iface, op)
         except usb.core.USBError as e:
-            if e.errno == errno.ETIMEDOUT and answer_expected:
-                self._guard.timed_out()
+            if e.errno == errno.ETIMEDOUT:
+                self._guard.timed_out(kind, answer_expected)
             raise
-        self._guard.answered()
+        self._guard.answered(kind)
         return result
 
     def _framed(self, iface: int, data: list[int] | bytes) -> bytes:
@@ -343,7 +367,7 @@ class HidrawTransport:
 
     def write_output(self, iface: int, data: list[int] | bytes, *,
                      answer_expected: bool = True) -> int:
-        return self._send(iface, lambda fd: os.write(fd, self._framed(iface, data)),
+        return self._send('output', iface, lambda fd: os.write(fd, self._framed(iface, data)),
                           answer_expected)
 
     def send_feature(self, iface: int, data: list[int] | bytes, *,
@@ -351,7 +375,7 @@ class HidrawTransport:
         def op(fd: int) -> None:
             buf = bytearray(self._framed(iface, data))
             fcntl.ioctl(fd, HIDIOCSFEATURE(len(buf)), buf)
-        self._send(iface, op, answer_expected)
+        self._send('feature', iface, op, answer_expected)
 
     def get_feature(self, iface: int, report_id: int, size: int) -> list[int]:
         """A feature report as GET_REPORT returns it: report id first when
@@ -361,7 +385,7 @@ class HidrawTransport:
             buf[0] = report_id & 0xFF
             n = fcntl.ioctl(fd, HIDIOCGFEATURE(len(buf)), buf, True)
             return bytes(buf[:n]) if isinstance(n, int) and n > 0 else bytes(buf)
-        data = self._send(iface, op)
+        data = self._send('feature', iface, op)
         return list(data if self.uses_report_ids(iface) else data[1:])
 
     def read(self, iface: int, size: int, timeout_ms: int) -> list[int]:
